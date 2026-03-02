@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 
 
 # OSM Format
+# https://www.opensnowmap.org/iframes/data.html
 # An extract of the osm database is available daily here: planet_pistes.osm.gz
 # https://www.opensnowmap.org/download/planet_pistes.osm.gz
 # File timestamp: planet_pistes-state.txt
