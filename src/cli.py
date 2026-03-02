@@ -1641,14 +1641,19 @@ def plot_eul_alt_combined(
     right_timestamps, right_data = collect_group_data(right_rows, ["eul1"], columns_map)
     eul_columns = COLUMNS["eul1"]
 
-    altitude_delta_timestamps: List[datetime] = []
-    altitude_deltas: List[float] = []
+    altitude_rate_timestamps: List[datetime] = []
+    altitude_rates: List[float] = []
     if len(gnss_altitudes) >= 2:
-        altitude_delta_timestamps = gnss_timestamps[:-1]
-        altitude_deltas = [
-            gnss_altitudes[idx + 1] - gnss_altitudes[idx]
-            for idx in range(len(gnss_altitudes) - 1)
-        ]
+        for idx in range(len(gnss_altitudes) - 1):
+            dt_seconds = (
+                gnss_timestamps[idx + 1] - gnss_timestamps[idx]
+            ).total_seconds()
+            if dt_seconds <= 0.0:
+                continue
+            altitude_rate_timestamps.append(gnss_timestamps[idx])
+            altitude_rates.append(
+                (gnss_altitudes[idx + 1] - gnss_altitudes[idx]) / dt_seconds
+            )
 
     if plot_backend == "pl":
         go, make_subplots = _require_plotly()
@@ -1660,7 +1665,7 @@ def plot_eul_alt_combined(
                 "LEFT EUL1",
                 "RIGHT EUL1",
                 "ALT (GNSS)",
-                "ALT Δ(next-current)",
+                "ALT RATE (m/s)",
             ],
             vertical_spacing=0.05,
         )
@@ -1701,13 +1706,13 @@ def plot_eul_alt_combined(
             row=3,
             col=1,
         )
-        if altitude_deltas:
+        if altitude_rates:
             fig.add_trace(
                 go.Scatter(
-                    x=altitude_delta_timestamps,
-                    y=altitude_deltas,
+                    x=altitude_rate_timestamps,
+                    y=altitude_rates,
                     mode="lines+markers",
-                    name="alt Δ(next-current)",
+                    name="alt rate (m/s)",
                 ),
                 row=4,
                 col=1,
@@ -1716,7 +1721,7 @@ def plot_eul_alt_combined(
         fig.update_yaxes(title_text="LEFT", row=1, col=1)
         fig.update_yaxes(title_text="RIGHT", row=2, col=1)
         fig.update_yaxes(title_text="altitude (m)", row=3, col=1)
-        fig.update_yaxes(title_text="Δ altitude (m)", row=4, col=1)
+        fig.update_yaxes(title_text="altitude rate (m/s)", row=4, col=1)
         fig.update_xaxes(title_text="time", row=4, col=1)
         fig.update_layout(
             height=1120,
@@ -1756,11 +1761,11 @@ def plot_eul_alt_combined(
         marker="o",
         markersize=3,
     )
-    if altitude_deltas:
+    if altitude_rates:
         axes_list[3].plot(
-            altitude_delta_timestamps,
-            altitude_deltas,
-            label="alt Δ(next-current)",
+            altitude_rate_timestamps,
+            altitude_rates,
+            label="alt rate (m/s)",
             marker="x",
             markersize=3,
         )
@@ -1780,8 +1785,8 @@ def plot_eul_alt_combined(
     axes_list[2].grid(True)
     axes_list[2].legend(loc="upper right")
 
-    axes_list[3].set_title("ALT Δ(next-current)")
-    axes_list[3].set_ylabel("Δ altitude (m)")
+    axes_list[3].set_title("ALT RATE (m/s)")
+    axes_list[3].set_ylabel("altitude rate (m/s)")
     axes_list[3].set_xlabel("time")
     axes_list[3].xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
     axes_list[3].grid(True)
