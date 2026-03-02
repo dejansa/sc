@@ -83,6 +83,8 @@ COLUMNS = {
     "ekf": ("Pitch(°)", "Roll(°)", "Yaw(°)"),  # Extended Kalman Filter
 }
 
+GROUP_CHOICES = tuple(COLUMNS.keys()) + ("eul_alt",)
+
 ANGLE_COLORS = {
     "AngleX(°)": "blue",
     "AngleY(°)": "green",
@@ -1599,6 +1601,151 @@ def plot_altitude(
     plt.show(block=block)
 
 
+def plot_eul_alt_combined(
+    rows_by_device: Dict[str, List[Dict[str, str]]],
+    gnss_timestamps: List[datetime],
+    gnss_altitudes: List[float],
+    *,
+    block: bool = True,
+    plot_backend: PlotBackend = "mp",
+) -> None:
+    """Plot LEFT/RIGHT `eul1` plus GNSS altitude in one 3-subplot figure."""
+
+    if not rows_by_device:
+        raise ValueError("No device data available for plotting")
+    if not gnss_timestamps:
+        raise ValueError("No GNSS altitude samples found")
+    if len(gnss_timestamps) != len(gnss_altitudes):
+        raise ValueError("GNSS timestamps and altitudes must have the same length")
+    if not has_quaternion_values(rows_by_device):
+        print("no Q values in this file")
+        return
+
+    labeled_rows: Dict[str, List[Dict[str, str]]] = {}
+    for idx, (device_name, rows) in enumerate(rows_by_device.items()):
+        label = device_to_sensor_label(device_name, fallback=f"sensor{idx + 1}")
+        labeled_rows[label] = rows
+
+    if "LEFT" in labeled_rows and "RIGHT" in labeled_rows:
+        left_rows = labeled_rows["LEFT"]
+        right_rows = labeled_rows["RIGHT"]
+    else:
+        ordered_rows = list(rows_by_device.values())
+        if len(ordered_rows) < 2:
+            raise ValueError("eul_alt requires both LEFT and RIGHT sensor streams")
+        left_rows = ordered_rows[0]
+        right_rows = ordered_rows[1]
+
+    columns_map = {"eul1": COLUMNS["eul1"]}
+    left_timestamps, left_data = collect_group_data(left_rows, ["eul1"], columns_map)
+    right_timestamps, right_data = collect_group_data(right_rows, ["eul1"], columns_map)
+    eul_columns = COLUMNS["eul1"]
+
+    if plot_backend == "pl":
+        go, make_subplots = _require_plotly()
+        fig = make_subplots(
+            rows=3,
+            cols=1,
+            shared_xaxes=True,
+            subplot_titles=["LEFT EUL1", "RIGHT EUL1", "ALT (GNSS)"],
+            vertical_spacing=0.05,
+        )
+
+        for column in eul_columns:
+            plot_color = ANGLE_COLORS.get(column)
+            fig.add_trace(
+                go.Scatter(
+                    x=left_timestamps,
+                    y=left_data["eul1"][column],
+                    mode="lines",
+                    name=f"LEFT {column}",
+                    line={"color": plot_color} if plot_color else None,
+                ),
+                row=1,
+                col=1,
+            )
+        for column in eul_columns:
+            plot_color = ANGLE_COLORS.get(column)
+            fig.add_trace(
+                go.Scatter(
+                    x=right_timestamps,
+                    y=right_data["eul1"][column],
+                    mode="lines",
+                    name=f"RIGHT {column}",
+                    line={"color": plot_color} if plot_color else None,
+                ),
+                row=2,
+                col=1,
+            )
+        fig.add_trace(
+            go.Scatter(
+                x=gnss_timestamps,
+                y=gnss_altitudes,
+                mode="lines",
+                name="altitude",
+            ),
+            row=3,
+            col=1,
+        )
+
+        fig.update_yaxes(title_text="LEFT", row=1, col=1)
+        fig.update_yaxes(title_text="RIGHT", row=2, col=1)
+        fig.update_yaxes(title_text="altitude (m)", row=3, col=1)
+        fig.update_xaxes(title_text="time", row=3, col=1)
+        fig.update_layout(
+            height=900,
+            showlegend=True,
+            title_text="EUL1 + ALT",
+        )
+        fig.show()
+        return
+
+    if plt is None or mdates is None:
+        raise RuntimeError(
+            "matplotlib is required for plotting. Install dependencies (e.g. `pip install matplotlib`)."
+        )
+
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(12, 10), squeeze=False)
+    axes_list = [axis[0] for axis in axes]
+
+    for column in eul_columns:
+        plot_color = ANGLE_COLORS.get(column)
+        axes_list[0].plot(
+            left_timestamps,
+            left_data["eul1"][column],
+            label=column,
+            color=plot_color,
+        )
+        axes_list[1].plot(
+            right_timestamps,
+            right_data["eul1"][column],
+            label=column,
+            color=plot_color,
+        )
+
+    axes_list[2].plot(gnss_timestamps, gnss_altitudes, label="altitude")
+
+    axes_list[0].set_title("LEFT EUL1")
+    axes_list[0].set_ylabel("LEFT")
+    axes_list[0].grid(True)
+    axes_list[0].legend(loc="upper right")
+
+    axes_list[1].set_title("RIGHT EUL1")
+    axes_list[1].set_ylabel("RIGHT")
+    axes_list[1].grid(True)
+    axes_list[1].legend(loc="upper right")
+
+    axes_list[2].set_title("ALT (GNSS)")
+    axes_list[2].set_ylabel("altitude (m)")
+    axes_list[2].set_xlabel("time")
+    axes_list[2].xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
+    axes_list[2].grid(True)
+    axes_list[2].legend(loc="upper right")
+
+    fig.tight_layout()
+    plt.show(block=block)
+
+
 def device_to_sensor_label(device_name: str, *, fallback: str) -> str:
     """Map a DeviceName to a human label (e.g. LEFT/RIGHT).
 
@@ -1948,10 +2095,10 @@ def parse_group_list(value: str) -> List[str]:
     groups = [group.strip().lower() for group in value.split(",") if group.strip()]
     if not groups:
         raise argparse.ArgumentTypeError("At least one column group must be provided")
-    invalid = [group for group in groups if group not in COLUMNS]
+    invalid = [group for group in groups if group not in GROUP_CHOICES]
     if invalid:
         raise argparse.ArgumentTypeError(
-            f"Unknown column groups: {', '.join(invalid)}; valid keys are: {', '.join(COLUMNS)}"
+            f"Unknown column groups: {', '.join(invalid)}; valid keys are: {', '.join(GROUP_CHOICES)}"
         )
     return groups
 
@@ -1998,7 +2145,7 @@ def parse_args() -> argparse.Namespace:
         default="acc",
         help=(
             "Comma-separated column groups to visualize\n"
-            f"(valid: {', '.join(COLUMNS.keys())}; default: %(default)s)\n"
+            f"(valid: {', '.join(GROUP_CHOICES)}; default: %(default)s)\n"
             "ang  - angles\n"
             "acc  - accelerations\n"
             "as   - angular speed (gyroscope)\n"
@@ -2009,6 +2156,7 @@ def parse_args() -> argparse.Namespace:
             "edge - edging angle around boot forward axis\n"
             "edge2 - edging angle plus pitch/yaw from same fusion\n"
             "alt  - GNSS altitude from *gnss.ride in a .zip\n"
+            "eul_alt - one figure with LEFT eul1, RIGHT eul1, and altitude\n"
             "tilt - pitch/roll from accelerometer + yaw heading\n"
             "sf0  - IMU-only roll fusion (acc + gyro)\n"
             "mad  - Madgwick filter\n"
@@ -2078,25 +2226,40 @@ def main() -> None:
     input_path = Path(args.file).expanduser()
     suffix = input_path.suffix.lower()
     groups: List[str] = list(args.groups)
-    if "alt" in groups:
+    wants_alt = "alt" in groups
+    wants_eul_alt = "eul_alt" in groups
+
+    gnss_timestamps: List[datetime] = []
+    gnss_altitudes: List[float] = []
+    has_gnss = False
+
+    if wants_alt or wants_eul_alt:
         if suffix != ".zip":
+            if wants_eul_alt:
+                raise ValueError("eul_alt group is only supported for .zip inputs")
             raise ValueError("alt group is only supported for .zip inputs")
         try:
             gnss_timestamps, gnss_altitudes = parse_gnss_ride_zip(input_path)
         except ValueError:
             print("gnss data not found in this zip")
         else:
-            plot_altitude(
-                gnss_timestamps,
-                gnss_altitudes,
-                block=False,
-                plot_backend=plot_backend,
-            )
-            did_plot = True
-        groups = [group for group in groups if group != "alt"]
+            has_gnss = True
 
-    if not groups:
-        rows_by_device: Dict[str, List[Dict[str, str]]] = {}
+    if wants_alt and has_gnss:
+        plot_altitude(
+            gnss_timestamps,
+            gnss_altitudes,
+            block=False,
+            plot_backend=plot_backend,
+        )
+        did_plot = True
+
+    groups = [group for group in groups if group not in {"alt", "eul_alt"}]
+
+    needs_device_rows = bool(groups) or wants_eul_alt
+
+    if not needs_device_rows:
+        rows_by_device = {}
     elif suffix == ".tsv":
         rows_by_device = parse_tsv_file(input_path)
     elif suffix == ".csv":
@@ -2110,9 +2273,18 @@ def main() -> None:
             "Unsupported file extension. Expected one of: .tsv, .csv, .ride, .zip. "
             f"Got: {input_path}"
         )
-    # total_rows = sum(len(rows) for rows in rows_by_device.values())
-    # print(f"Parsed {total_rows} rows from {args.file}")
-    if rows_by_device:
+
+    if wants_eul_alt and rows_by_device and has_gnss:
+        plot_eul_alt_combined(
+            rows_by_device,
+            gnss_timestamps,
+            gnss_altitudes,
+            block=False,
+            plot_backend=plot_backend,
+        )
+        did_plot = True
+
+    if rows_by_device and groups:
         plot_devices(
             rows_by_device,
             column_groups=groups,
