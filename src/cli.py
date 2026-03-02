@@ -1641,13 +1641,27 @@ def plot_eul_alt_combined(
     right_timestamps, right_data = collect_group_data(right_rows, ["eul1"], columns_map)
     eul_columns = COLUMNS["eul1"]
 
+    altitude_delta_timestamps: List[datetime] = []
+    altitude_deltas: List[float] = []
+    if len(gnss_altitudes) >= 2:
+        altitude_delta_timestamps = gnss_timestamps[:-1]
+        altitude_deltas = [
+            gnss_altitudes[idx + 1] - gnss_altitudes[idx]
+            for idx in range(len(gnss_altitudes) - 1)
+        ]
+
     if plot_backend == "pl":
         go, make_subplots = _require_plotly()
         fig = make_subplots(
-            rows=3,
+            rows=4,
             cols=1,
             shared_xaxes=True,
-            subplot_titles=["LEFT EUL1", "RIGHT EUL1", "ALT (GNSS)"],
+            subplot_titles=[
+                "LEFT EUL1",
+                "RIGHT EUL1",
+                "ALT (GNSS)",
+                "ALT Δ(next-current)",
+            ],
             vertical_spacing=0.05,
         )
 
@@ -1681,19 +1695,31 @@ def plot_eul_alt_combined(
             go.Scatter(
                 x=gnss_timestamps,
                 y=gnss_altitudes,
-                mode="lines",
+                mode="lines+markers",
                 name="altitude",
             ),
             row=3,
             col=1,
         )
+        if altitude_deltas:
+            fig.add_trace(
+                go.Scatter(
+                    x=altitude_delta_timestamps,
+                    y=altitude_deltas,
+                    mode="lines+markers",
+                    name="alt Δ(next-current)",
+                ),
+                row=4,
+                col=1,
+            )
 
         fig.update_yaxes(title_text="LEFT", row=1, col=1)
         fig.update_yaxes(title_text="RIGHT", row=2, col=1)
         fig.update_yaxes(title_text="altitude (m)", row=3, col=1)
-        fig.update_xaxes(title_text="time", row=3, col=1)
+        fig.update_yaxes(title_text="Δ altitude (m)", row=4, col=1)
+        fig.update_xaxes(title_text="time", row=4, col=1)
         fig.update_layout(
-            height=900,
+            height=1120,
             showlegend=True,
             title_text="EUL1 + ALT",
         )
@@ -1705,7 +1731,7 @@ def plot_eul_alt_combined(
             "matplotlib is required for plotting. Install dependencies (e.g. `pip install matplotlib`)."
         )
 
-    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(12, 10), squeeze=False)
+    fig, axes = plt.subplots(4, 1, sharex=True, figsize=(12, 12), squeeze=False)
     axes_list = [axis[0] for axis in axes]
 
     for column in eul_columns:
@@ -1723,7 +1749,21 @@ def plot_eul_alt_combined(
             color=plot_color,
         )
 
-    axes_list[2].plot(gnss_timestamps, gnss_altitudes, label="altitude")
+    axes_list[2].plot(
+        gnss_timestamps,
+        gnss_altitudes,
+        label="altitude",
+        marker="o",
+        markersize=3,
+    )
+    if altitude_deltas:
+        axes_list[3].plot(
+            altitude_delta_timestamps,
+            altitude_deltas,
+            label="alt Δ(next-current)",
+            marker="x",
+            markersize=3,
+        )
 
     axes_list[0].set_title("LEFT EUL1")
     axes_list[0].set_ylabel("LEFT")
@@ -1737,10 +1777,15 @@ def plot_eul_alt_combined(
 
     axes_list[2].set_title("ALT (GNSS)")
     axes_list[2].set_ylabel("altitude (m)")
-    axes_list[2].set_xlabel("time")
-    axes_list[2].xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
     axes_list[2].grid(True)
     axes_list[2].legend(loc="upper right")
+
+    axes_list[3].set_title("ALT Δ(next-current)")
+    axes_list[3].set_ylabel("Δ altitude (m)")
+    axes_list[3].set_xlabel("time")
+    axes_list[3].xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
+    axes_list[3].grid(True)
+    axes_list[3].legend(loc="upper right")
 
     fig.tight_layout()
     plt.show(block=block)
