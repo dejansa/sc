@@ -1,4 +1,5 @@
 import argparse
+import bisect
 import csv
 import io
 import math
@@ -83,7 +84,7 @@ COLUMNS = {
     "ekf": ("Pitch(°)", "Roll(°)", "Yaw(°)"),  # Extended Kalman Filter
 }
 
-GROUP_CHOICES = tuple(COLUMNS.keys()) + ("eul_alt",)
+GROUP_CHOICES = tuple(COLUMNS.keys()) + ("eul_alt", "eul2_alt")
 
 ANGLE_COLORS = {
     "AngleX(°)": "blue",
@@ -1235,6 +1236,158 @@ def compute_moving_average(values: List[float], window: int) -> List[float]:
     return averages
 
 
+def _seconds_from_timestamps(timestamps: List[datetime]) -> List[float]:
+    """Convert datetimes to relative seconds referenced to first timestamp."""
+
+    if not timestamps:
+        return []
+    start = timestamps[0]
+    return [(ts - start).total_seconds() for ts in timestamps]
+
+
+def _interpolate_series(
+    source_times: List[float],
+    source_values: List[float],
+    target_times: List[float],
+) -> List[float]:
+    """Linearly interpolate source samples at target times.
+
+    Caller must ensure each target time lies within source time bounds.
+    """
+
+    if not source_times or not source_values:
+        return []
+    if len(source_times) != len(source_values):
+        raise ValueError("Interpolation inputs must have the same length")
+
+    interpolated: List[float] = []
+    for target in target_times:
+        if target <= source_times[0]:
+            interpolated.append(source_values[0])
+            continue
+        if target >= source_times[-1]:
+            interpolated.append(source_values[-1])
+            continue
+
+        right_index = bisect.bisect_left(source_times, target)
+        if right_index < len(source_times) and source_times[right_index] == target:
+            interpolated.append(source_values[right_index])
+            continue
+
+        left_index = right_index - 1
+        t0 = source_times[left_index]
+        t1 = source_times[right_index]
+        v0 = source_values[left_index]
+        v1 = source_values[right_index]
+        if t1 <= t0:
+            interpolated.append(v0)
+            continue
+
+        alpha = (target - t0) / (t1 - t0)
+        interpolated.append(v0 + alpha * (v1 - v0))
+
+    return interpolated
+
+
+def align_series_to_left_timestamps(
+    left_timestamps: List[datetime],
+    left_values: List[float],
+    right_timestamps: List[datetime],
+    right_values: List[float],
+) -> tuple[List[datetime], List[float], List[float]]:
+    """Align LEFT/RIGHT series on LEFT timestamps over their overlap interval.
+
+    Returns:
+        (aligned_timestamps, aligned_left_values, aligned_right_values)
+    """
+
+    if not left_timestamps or not right_timestamps:
+        return [], [], []
+    if len(left_timestamps) != len(left_values):
+        raise ValueError("LEFT timestamps and values must have same length")
+    if len(right_timestamps) != len(right_values):
+        raise ValueError("RIGHT timestamps and values must have same length")
+
+    overlap_start = max(left_timestamps[0], right_timestamps[0])
+    overlap_end = min(left_timestamps[-1], right_timestamps[-1])
+    if overlap_start > overlap_end:
+        return [], [], []
+
+    aligned_timestamps: List[datetime] = []
+    aligned_left_values: List[float] = []
+    for ts, value in zip(left_timestamps, left_values):
+        if overlap_start <= ts <= overlap_end:
+            aligned_timestamps.append(ts)
+            aligned_left_values.append(value)
+
+    if not aligned_timestamps:
+        return [], [], []
+
+    right_times_seconds = _seconds_from_timestamps(right_timestamps)
+    aligned_times_seconds = [
+        (ts - right_timestamps[0]).total_seconds() for ts in aligned_timestamps
+    ]
+    aligned_right_values = _interpolate_series(
+        right_times_seconds,
+        right_values,
+        aligned_times_seconds,
+    )
+    return aligned_timestamps, aligned_left_values, aligned_right_values
+
+
+def collapse_duplicate_timestamps(
+    timestamps: List[datetime],
+    values: List[float],
+) -> tuple[List[datetime], List[float]]:
+    """Collapse repeated timestamps by averaging values at each timestamp."""
+
+    if len(timestamps) != len(values):
+        raise ValueError("timestamps and values must have the same length")
+    if not timestamps:
+        return [], []
+
+    collapsed_timestamps: List[datetime] = []
+    collapsed_values: List[float] = []
+
+    current_ts = timestamps[0]
+    running_sum = values[0]
+    running_count = 1
+
+    for ts, value in zip(timestamps[1:], values[1:]):
+        if ts == current_ts:
+            running_sum += value
+            running_count += 1
+            continue
+
+        collapsed_timestamps.append(current_ts)
+        collapsed_values.append(running_sum / running_count)
+        current_ts = ts
+        running_sum = value
+        running_count = 1
+
+    collapsed_timestamps.append(current_ts)
+    collapsed_values.append(running_sum / running_count)
+    return collapsed_timestamps, collapsed_values
+
+
+def suppress_angle_spikes(values: List[float], max_step_deg: float) -> List[float]:
+    """Replace spikes larger than `max_step_deg` with previous value."""
+
+    if not values:
+        return []
+    if max_step_deg <= 0.0:
+        return list(values)
+
+    filtered: List[float] = [values[0]]
+    for value in values[1:]:
+        previous = filtered[-1]
+        if abs(value - previous) > max_step_deg:
+            filtered.append(previous)
+        else:
+            filtered.append(value)
+    return filtered
+
+
 def _estimate_sample_interval(timestamps: List[datetime]) -> float:
     """Return the average positive spacing between consecutive timestamps."""
 
@@ -1796,6 +1949,215 @@ def plot_eul_alt_combined(
     plt.show(block=block)
 
 
+def plot_eul2_alt_combined(
+    rows_by_device: Dict[str, List[Dict[str, str]]],
+    gnss_timestamps: List[datetime],
+    gnss_altitudes: List[float],
+    *,
+    block: bool = True,
+    plot_backend: PlotBackend = "mp",
+    ma_window: int = 5,
+    max_step_deg: float = 30.0,
+) -> None:
+    """Plot LEFT/RIGHT Eul1Y, their difference, and GNSS altitude.
+
+    Note: The CLI option name remains `eul2_alt` for compatibility, but the
+    Y-angle signal here intentionally matches `eul_alt` (Eul1Y convention).
+    """
+
+    if not rows_by_device:
+        raise ValueError("No device data available for plotting")
+    if not gnss_timestamps:
+        raise ValueError("No GNSS altitude samples found")
+    if len(gnss_timestamps) != len(gnss_altitudes):
+        raise ValueError("GNSS timestamps and altitudes must have the same length")
+    if not has_quaternion_values(rows_by_device):
+        print("no Q values in this file")
+        return
+    if ma_window <= 0:
+        raise ValueError("ma_window must be a positive integer")
+    if max_step_deg <= 0.0:
+        raise ValueError("max_step_deg must be a positive number")
+
+    labeled_rows: Dict[str, List[Dict[str, str]]] = {}
+    for idx, (device_name, rows) in enumerate(rows_by_device.items()):
+        label = device_to_sensor_label(device_name, fallback=f"sensor{idx + 1}")
+        labeled_rows[label] = rows
+
+    if "LEFT" in labeled_rows and "RIGHT" in labeled_rows:
+        left_rows = labeled_rows["LEFT"]
+        right_rows = labeled_rows["RIGHT"]
+    else:
+        ordered_rows = list(rows_by_device.values())
+        if len(ordered_rows) < 2:
+            raise ValueError("eul2_alt requires both LEFT and RIGHT sensor streams")
+        left_rows = ordered_rows[0]
+        right_rows = ordered_rows[1]
+
+    columns_map = {"eul1": COLUMNS["eul1"]}
+    left_timestamps, left_data = collect_group_data(left_rows, ["eul1"], columns_map)
+    right_timestamps, right_data = collect_group_data(right_rows, ["eul1"], columns_map)
+
+    left_y = left_data["eul1"]["Eul1Y(°)"]
+    right_y = right_data["eul1"]["Eul1Y(°)"]
+
+    left_timestamps, left_y = collapse_duplicate_timestamps(left_timestamps, left_y)
+    right_timestamps, right_y = collapse_duplicate_timestamps(
+        right_timestamps,
+        right_y,
+    )
+
+    aligned_timestamps, aligned_left_y, aligned_right_y = align_series_to_left_timestamps(
+        left_timestamps,
+        left_y,
+        right_timestamps,
+        right_y,
+    )
+    if not aligned_timestamps:
+        raise ValueError("No overlapping LEFT/RIGHT timestamps for eul2_alt")
+
+    aligned_left_y = suppress_angle_spikes(aligned_left_y, max_step_deg)
+    aligned_right_y = suppress_angle_spikes(aligned_right_y, max_step_deg)
+
+    left_y_smoothed = compute_moving_average(aligned_left_y, ma_window)
+    right_y_smoothed = compute_moving_average(aligned_right_y, ma_window)
+
+    diff_count = min(
+        len(aligned_timestamps),
+        len(left_y_smoothed),
+        len(right_y_smoothed),
+    )
+    diff_timestamps = aligned_timestamps[:diff_count]
+    y_diff = [
+        left_y_smoothed[idx] - right_y_smoothed[idx]
+        for idx in range(diff_count)
+    ]
+
+    if plot_backend == "pl":
+        go, make_subplots = _require_plotly()
+        fig = make_subplots(
+            rows=3,
+            cols=1,
+            shared_xaxes=True,
+            subplot_titles=[
+                "Eul1Y LEFT vs RIGHT",
+                "Eul1Y LEFT-RIGHT",
+                "ALT (GNSS)",
+            ],
+            vertical_spacing=0.06,
+        )
+
+        fig.add_trace(
+            go.Scatter(
+                x=diff_timestamps,
+                y=left_y_smoothed,
+                mode="lines",
+                name=f"LEFT Eul1Y MA ({ma_window})",
+                line={"color": "green"},
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=diff_timestamps,
+                y=right_y_smoothed,
+                mode="lines",
+                name=f"RIGHT Eul1Y MA ({ma_window})",
+                line={"color": "orange"},
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=diff_timestamps,
+                y=y_diff,
+                mode="lines",
+                name=f"LEFT-RIGHT Eul1Y MA ({ma_window})",
+                line={"color": "red"},
+            ),
+            row=2,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=gnss_timestamps,
+                y=gnss_altitudes,
+                mode="lines+markers",
+                name="altitude",
+            ),
+            row=3,
+            col=1,
+        )
+
+        fig.update_yaxes(title_text="angle (°)", row=1, col=1)
+        fig.update_yaxes(title_text="difference (°)", row=2, col=1)
+        fig.update_yaxes(title_text="altitude (m)", row=3, col=1)
+        fig.update_xaxes(title_text="time", row=3, col=1)
+        fig.update_layout(
+            height=920,
+            showlegend=True,
+            title_text="EUL2 ALT",
+        )
+        fig.show()
+        return
+
+    if plt is None or mdates is None:
+        raise RuntimeError(
+            "matplotlib is required for plotting. Install dependencies (e.g. `pip install matplotlib`)."
+        )
+
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(12, 9), squeeze=False)
+    axes_list = [axis[0] for axis in axes]
+
+    axes_list[0].plot(
+        diff_timestamps,
+        left_y_smoothed,
+        label=f"LEFT Eul1Y MA ({ma_window})",
+        color="green",
+    )
+    axes_list[0].plot(
+        diff_timestamps,
+        right_y_smoothed,
+        label=f"RIGHT Eul1Y MA ({ma_window})",
+        color="orange",
+    )
+    axes_list[1].plot(
+        diff_timestamps,
+        y_diff,
+        label=f"LEFT-RIGHT Eul1Y MA ({ma_window})",
+        color="red",
+    )
+    axes_list[2].plot(
+        gnss_timestamps,
+        gnss_altitudes,
+        label="altitude",
+        marker="o",
+        markersize=3,
+    )
+
+    axes_list[0].set_title("Eul1Y LEFT vs RIGHT")
+    axes_list[0].set_ylabel("angle (°)")
+    axes_list[0].grid(True)
+    axes_list[0].legend(loc="upper right")
+
+    axes_list[1].set_title("Eul1Y LEFT-RIGHT")
+    axes_list[1].set_ylabel("difference (°)")
+    axes_list[1].grid(True)
+    axes_list[1].legend(loc="upper right")
+
+    axes_list[2].set_title("ALT (GNSS)")
+    axes_list[2].set_ylabel("altitude (m)")
+    axes_list[2].set_xlabel("time")
+    axes_list[2].xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
+    axes_list[2].grid(True)
+    axes_list[2].legend(loc="upper right")
+
+    fig.tight_layout()
+    plt.show(block=block)
+
+
 def device_to_sensor_label(device_name: str, *, fallback: str) -> str:
     """Map a DeviceName to a human label (e.g. LEFT/RIGHT).
 
@@ -2207,6 +2569,7 @@ def parse_args() -> argparse.Namespace:
             "edge2 - edging angle plus pitch/yaw from same fusion\n"
             "alt  - GNSS altitude from *gnss.ride in a .zip\n"
             "eul_alt - one figure with LEFT eul1, RIGHT eul1, and altitude\n"
+            "eul2_alt - one figure with LEFT/RIGHT Eul2Y, LEFT-RIGHT Eul2Y, and altitude\n"
             "tilt - pitch/roll from accelerometer + yaw heading\n"
             "sf0  - IMU-only roll fusion (acc + gyro)\n"
             "mad  - Madgwick filter\n"
@@ -2251,6 +2614,16 @@ def parse_args() -> argparse.Namespace:
         help="Simple moving average window size per signal (default: %(default)s)",
     )
     parser.add_argument(
+        "--max-step-deg",
+        type=float,
+        default=30.0,
+        help=(
+            "Maximum allowed per-sample angle change (degrees) for eul2_alt "
+            "despiking. Larger jumps are replaced by previous value "
+            "(default: %(default)s)."
+        ),
+    )
+    parser.add_argument(
         "-f",
         "--fft",
         action="store_true",
@@ -2278,15 +2651,18 @@ def main() -> None:
     groups: List[str] = list(args.groups)
     wants_alt = "alt" in groups
     wants_eul_alt = "eul_alt" in groups
+    wants_aul2_alt = "eul2_alt" in groups
 
     gnss_timestamps: List[datetime] = []
     gnss_altitudes: List[float] = []
     has_gnss = False
 
-    if wants_alt or wants_eul_alt:
+    if wants_alt or wants_eul_alt or wants_aul2_alt:
         if suffix != ".zip":
             if wants_eul_alt:
                 raise ValueError("eul_alt group is only supported for .zip inputs")
+            if wants_aul2_alt:
+                raise ValueError("eul2_alt group is only supported for .zip inputs")
             raise ValueError("alt group is only supported for .zip inputs")
         try:
             gnss_timestamps, gnss_altitudes = parse_gnss_ride_zip(input_path)
@@ -2304,9 +2680,9 @@ def main() -> None:
         )
         did_plot = True
 
-    groups = [group for group in groups if group not in {"alt", "eul_alt"}]
+    groups = [group for group in groups if group not in {"alt", "eul_alt", "eul2_alt"}]
 
-    needs_device_rows = bool(groups) or wants_eul_alt
+    needs_device_rows = bool(groups) or wants_eul_alt or wants_aul2_alt
 
     if not needs_device_rows:
         rows_by_device = {}
@@ -2331,6 +2707,18 @@ def main() -> None:
             gnss_altitudes,
             block=False,
             plot_backend=plot_backend,
+        )
+        did_plot = True
+
+    if wants_aul2_alt and rows_by_device and has_gnss:
+        plot_eul2_alt_combined(
+            rows_by_device,
+            gnss_timestamps,
+            gnss_altitudes,
+            block=False,
+            plot_backend=plot_backend,
+            ma_window=args.ma_window,
+            max_step_deg=args.max_step_deg,
         )
         did_plot = True
 
