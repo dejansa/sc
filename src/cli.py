@@ -82,6 +82,9 @@ COLUMNS = {
     "mad": ("Pitch(°)", "Roll(°)", "Yaw(°)"),  # Madgwick filter
     "mah": ("Pitch(°)", "Roll(°)", "Yaw(°)"),  # Mahony filter
     "ekf": ("Pitch(°)", "Roll(°)", "Yaw(°)"),  # Extended Kalman Filter
+    "force": ("LoadFactor(g)", "ForcePerKg(N/kg)"),  # IMU load proxy
+    "speed": ("SpeedIMU(m/s)", "SpeedIMU(km/h)"),  # IMU-integrated speed estimate
+    "radius": ("TurnRadius(m)",),  # IMU-derived turn radius estimate
 }
 
 GROUP_CHOICES = tuple(COLUMNS.keys()) + ("eul_alt", "eul2_alt")
@@ -318,6 +321,27 @@ def quaternion_to_euler_xyz_deg_enu(
 
     roll_deg, pitch_deg, yaw_deg = quaternion_to_euler_deg(q_enu)
     return roll_deg, pitch_deg, yaw_deg
+
+
+def rotate_vector_world_to_body(
+    q: tuple[float, float, float, float],
+    vector: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    """Rotate a world-frame vector into the body frame using sensor quaternion."""
+
+    qw, qx, qy, qz = q
+    vw, vx, vy, vz = (0.0, vector[0], vector[1], vector[2])
+
+    aw = qw * vw - qx * vx - qy * vy - qz * vz
+    ax = qw * vx + qx * vw + qy * vz - qz * vy
+    ay = qw * vy - qx * vz + qy * vw + qz * vx
+    az = qw * vz + qx * vy - qy * vx + qz * vw
+
+    cw, cx, cy, cz = (qw, -qx, -qy, -qz)
+    bx = aw * cx + ax * cw + ay * cz - az * cy
+    by = aw * cy - ax * cz + ay * cw + az * cx
+    bz = aw * cz + ax * cy - ay * cx + az * cw
+    return (bx, by, bz)
 
 
 def parse_timestamp(value: str, row_index: int) -> datetime:
@@ -757,6 +781,15 @@ def collect_group_data(
     sf0_initialized = False
     sf0_alpha = 0.98
 
+    needs_imu_kinematics = any(
+        group in {"force", "speed", "radius"} for group in columns_map
+    )
+    gravity_mps2 = 9.80665
+    speed_mps = 0.0
+    last_turn_radius_m = 0.0
+    last_yaw_deg: float | None = None
+    stationary_counter = 0
+
     if needs_ahrs:
         try:
             import numpy as np  # type: ignore[no-redef]
@@ -800,6 +833,106 @@ def collect_group_data(
                 if dt_candidate > 0.0:
                     last_dt = dt_candidate
             prev_ts = ts
+
+        load_factor_g = 0.0
+        force_per_kg = 0.0
+        speed_kmh = speed_mps * 3.6
+        turn_radius_m = last_turn_radius_m
+
+        if needs_imu_kinematics:
+            ax_val = row.get("AccX(g)")
+            ay_val = row.get("AccY(g)")
+            az_val = row.get("AccZ(g)")
+            gx_val = row.get("AsX(°/s)")
+            gy_val = row.get("AsY(°/s)")
+            gz_val = row.get("AsZ(°/s)")
+            if (
+                ax_val is None
+                or ay_val is None
+                or az_val is None
+                or gx_val is None
+                or gy_val is None
+                or gz_val is None
+            ):
+                raise KeyError(
+                    "CSV is missing one of the required IMU columns for "
+                    "'force'/'speed'/'radius': 'AccX(g)', 'AccY(g)', "
+                    "'AccZ(g)', 'AsX(°/s)', 'AsY(°/s)', 'AsZ(°/s)'"
+                )
+            try:
+                ax_g = float(ax_val)
+                ay_g = float(ay_val)
+                az_g = float(az_val)
+                gx_dps = float(gx_val)
+                gy_dps = float(gy_val)
+                gz_dps = float(gz_val)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Non-numeric entry in IMU columns at row {idx}"
+                ) from exc
+
+            quat = extract_quaternion_wxyz(row)
+            if quat is not None:
+                g_world = (0.0, 0.0, -gravity_mps2)
+                g_body = rotate_vector_world_to_body(quat, g_world)
+                f_body = (
+                    ax_g * gravity_mps2,
+                    ay_g * gravity_mps2,
+                    az_g * gravity_mps2,
+                )
+                lin_body = (
+                    f_body[0] + g_body[0],
+                    f_body[1] + g_body[1],
+                    f_body[2] + g_body[2],
+                )
+
+                # Load proxy from the specific-force magnitude measured by IMU.
+                force_per_kg = math.sqrt(
+                    f_body[0] * f_body[0]
+                    + f_body[1] * f_body[1]
+                    + f_body[2] * f_body[2]
+                )
+                load_factor_g = force_per_kg / gravity_mps2
+
+                dt = last_dt if last_dt > 0.0 else 0.01
+                forward_acc_mps2 = lin_body[0]
+                speed_mps = max(0.0, (speed_mps + forward_acc_mps2 * dt) * 0.995)
+
+                acc_norm_g = math.sqrt(ax_g * ax_g + ay_g * ay_g + az_g * az_g)
+                gyro_norm_dps = math.sqrt(
+                    gx_dps * gx_dps + gy_dps * gy_dps + gz_dps * gz_dps
+                )
+                if abs(acc_norm_g - 1.0) < 0.04 and gyro_norm_dps < 6.0:
+                    stationary_counter += 1
+                else:
+                    stationary_counter = 0
+                if stationary_counter >= 5:
+                    speed_mps = 0.0
+
+                _roll_deg, _pitch_deg, yaw_deg = quaternion_to_euler_deg(quat)
+                if last_yaw_deg is None:
+                    yaw_rate_rad_s = math.radians(gz_dps)
+                else:
+                    yaw_delta_deg = yaw_deg - last_yaw_deg
+                    while yaw_delta_deg > 180.0:
+                        yaw_delta_deg -= 360.0
+                    while yaw_delta_deg < -180.0:
+                        yaw_delta_deg += 360.0
+                    yaw_rate_rad_s = math.radians(yaw_delta_deg) / dt
+                last_yaw_deg = yaw_deg
+
+                if speed_mps > 0.8 and abs(yaw_rate_rad_s) > 0.05:
+                    turn_radius_m = abs(speed_mps / yaw_rate_rad_s)
+                    turn_radius_m = max(1.0, min(250.0, turn_radius_m))
+                    last_turn_radius_m = turn_radius_m
+            else:
+                # Without quaternion data we still expose a load proxy and keep
+                # speed/radius stable at the latest known values.
+                acc_norm_g = math.sqrt(ax_g * ax_g + ay_g * ay_g + az_g * az_g)
+                load_factor_g = acc_norm_g
+                force_per_kg = acc_norm_g * gravity_mps2
+
+            speed_kmh = speed_mps * 3.6
 
         for group, columns in columns_map.items():
             if group == "q":
@@ -1045,6 +1178,17 @@ def collect_group_data(
                         sf0_roll_rad = sf0_alpha * sf0_roll_rad + (1.0 - sf0_alpha) * roll_acc
 
                 column_data[group]["Roll(°)"].append(math.degrees(sf0_roll_rad))
+                continue
+            if group == "force":
+                column_data[group]["LoadFactor(g)"].append(load_factor_g)
+                column_data[group]["ForcePerKg(N/kg)"].append(force_per_kg)
+                continue
+            if group == "speed":
+                column_data[group]["SpeedIMU(m/s)"].append(speed_mps)
+                column_data[group]["SpeedIMU(km/h)"].append(speed_kmh)
+                continue
+            if group == "radius":
+                column_data[group]["TurnRadius(m)"].append(turn_radius_m)
                 continue
             if group in {"mad", "mah", "ekf"}:
                 ax_val = row.get("AccX(g)")
@@ -2574,7 +2718,10 @@ def parse_args() -> argparse.Namespace:
             "sf0  - IMU-only roll fusion (acc + gyro)\n"
             "mad  - Madgwick filter\n"
             "mah  - Mahony filter\n"
-            "ekf  - Extended Kalman Filter"
+            "ekf  - Extended Kalman Filter\n"
+            "force - IMU load proxy (load factor + force per kg)\n"
+            "speed - IMU-only integrated ski speed estimate\n"
+            "radius - IMU-only turn radius estimate (speed/yaw-rate)"
         ),
     )
     parser.add_argument(
