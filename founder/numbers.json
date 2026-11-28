@@ -1,0 +1,27 @@
+{
+  "business": "Ski Coach - illustrative school season model in EUR",
+  "unit": "new annual school contract including three sensor pairs",
+  "price": 900,
+  "variable": [
+    {"label": "Six sensors at EUR 30 each", "cost": 180},
+    {"label": "Mounts and cases (estimate)", "cost": 30},
+    {"label": "Shipping and handling (estimate)", "cost": 20},
+    {"label": "Replacement and transaction allowance (estimate)", "cost": 30}
+  ],
+  "fixed_monthly": [
+    {"label": "Part-time delivery and support (estimate)", "cost": 3000},
+    {"label": "Sales and travel (estimate)", "cost": 1000},
+    {"label": "Software, admin, insurance (estimate)", "cost": 1000}
+  ],
+  "startup": [
+    {"label": "Prototype and engineering cash (estimate)", "cost": 16000},
+    {"label": "On-snow validation and coaching (estimate)", "cost": 12000},
+    {"label": "Mobile and design cash (estimate)", "cost": 7000},
+    {"label": "Pilot equipment and field travel (estimate)", "cost": 4000},
+    {"label": "Legal and insurance setup (estimate)", "cost": 3000},
+    {"label": "Contingency (estimate)", "cost": 3000}
+  ],
+  "days_per_month": 1,
+  "plan_per_day": 8.3333333333,
+  "ramp_per_day": [0, 0, 1, 2, 3, 2, 1, 1, 0, 0, 0, 0]
+}
